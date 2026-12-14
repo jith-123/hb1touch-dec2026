@@ -1,0 +1,38 @@
+# ── Terraform state & backend ─────────────────────────────────────────────────
+*.tfstate
+*.tfstate.*
+*.tfstate.backup
+.terraform/
+.terraform.lock.hcl
+
+# ── Plan files (may contain secrets) ─────────────────────────────────────────
+*.tfplan
+
+# ── Infracost output files ────────────────────────────────────────────────────
+infracost.json
+infracost-*.json
+infracost-*.txt
+
+# ── Override files (local developer overrides — not for shared state) ─────────
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# ── Crash logs ────────────────────────────────────────────────────────────────
+crash.log
+crash.*.log
+
+# ── CLI config ────────────────────────────────────────────────────────────────
+.terraformrc
+terraform.rc
+
+# ── OS / editor noise ─────────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+.vscode/
+*.swp
+*.swo
+
+# ── Copilot / AI assistant internal files ─────────────────────────────────────
+.claude/
