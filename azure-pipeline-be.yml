@@ -1,0 +1,254 @@
+# =============================================================================
+# azure-pipelines.yml  —  OneTouch API  |  Single pipeline, all environments
+# =============================================================================
+# Branch → Environment mapping:
+#   develop  →  dev   (rpm-dev-app)
+#   main     →  demo  (rpm-demo-app)
+#
+# PR behaviour:
+#   PR opened/updated  →  Lint + Test only (no build/deploy)
+#   Merged to branch   →  Lint + Test + Build + Push ACR + Deploy Web App
+#
+# Pre-requisites:
+#   Service Connection : RPM_Service_Connection_ADO (Azure Resource Manager — WIF)
+#   ADO Library → Variable Groups:
+#     api-dev-vars   → ACR_NAME, ACR_LOGIN_SERVER, WEB_APP_NAME, RESOURCE_GROUP
+#     api-demo-vars  → ACR_NAME, ACR_LOGIN_SERVER, WEB_APP_NAME, RESOURCE_GROUP
+# =============================================================================
+
+trigger:
+  branches:
+    include:
+      - develop
+      - main
+  paths:
+    include:
+      - '**'
+    exclude:
+      - '*.yml'
+      - '**/*.yml'
+      - .gitignore
+      - README.md
+
+# Run Lint + Test on every PR targeting develop — no build/deploy
+pr:
+  branches:
+    include:
+      - develop
+  paths:
+    include:
+      - '**'
+    exclude:
+      - '*.yml'
+      - '**/*.yml'
+      - .gitignore
+      - README.md
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  DOTNET_VERSION: '10.0.x'
+  SOLUTION_PATH: 'RPM.slnx'
+  API_PROJECT: 'RPM.Api/RPM.Api.csproj'
+  IMAGE_NAME: 'rpm-api'
+  IMAGE_TAG: '$(Build.BuildId)'
+
+# =============================================================================
+# STAGE 1 — Lint  (.NET format check)
+# =============================================================================
+stages:
+- stage: Lint
+  displayName: 'Lint — dotnet format'
+  jobs:
+  - job: LintJob
+    displayName: 'dotnet format check'
+    steps:
+
+    - task: UseDotNet@2
+      displayName: 'Use .NET $(DOTNET_VERSION)'
+      inputs:
+        version: $(DOTNET_VERSION)
+
+    - script: dotnet restore $(SOLUTION_PATH)
+      displayName: 'dotnet restore'
+
+    - script: dotnet format $(SOLUTION_PATH) --verify-no-changes --no-restore
+      displayName: 'dotnet format — verify'
+      continueOnError: false
+
+# =============================================================================
+# STAGE 2 — Test  (unit + integration tests)
+# =============================================================================
+- stage: Test
+  displayName: 'Test — Unit + Integration'
+  dependsOn: Lint
+  condition: succeeded('Lint')
+  jobs:
+  - job: TestJob
+    displayName: 'dotnet test'
+    steps:
+
+    - task: UseDotNet@2
+      displayName: 'Use .NET $(DOTNET_VERSION)'
+      inputs:
+        version: $(DOTNET_VERSION)
+
+    - script: dotnet restore $(SOLUTION_PATH)
+      displayName: 'dotnet restore'
+
+    - script: |
+        dotnet test $(SOLUTION_PATH) \
+          --no-restore \
+          --logger "trx;LogFileName=test-results.trx" \
+          --results-directory $(Agent.TempDirectory)/TestResults
+      displayName: 'dotnet test'
+      continueOnError: false
+
+    - task: PublishTestResults@2
+      displayName: 'Publish test results'
+      inputs:
+        testResultsFormat: VSTest
+        testResultsFiles: '$(Agent.TempDirectory)/TestResults/**/*.trx'
+      condition: always()
+
+# =============================================================================
+# STAGE 3 — Build + Push to ACR  (only on branch push, not PR)
+# =============================================================================
+- stage: Build
+  displayName: 'Build + Push → ACR'
+  dependsOn: Test
+  condition: |
+    and(
+      succeeded('Test'),
+      ne(variables['Build.Reason'], 'PullRequest')
+    )
+  variables:
+  - ${{ if eq(variables['Build.SourceBranch'], 'refs/heads/main') }}:
+    - group: api-demo-vars
+    - group: api-demo-secrets
+  - ${{ if ne(variables['Build.SourceBranch'], 'refs/heads/main') }}:
+    - group: api-dev-vars
+    - group: api-dev-secrets
+  jobs:
+  - job: BuildPushJob
+    displayName: 'Docker build + ACR push'
+    steps:
+
+    - task: qetza.replacetokens.replacetokens-task.replacetokens@6
+      displayName: 'Token replace — appsettings.json'
+      inputs:
+        sources: 'RPM.Api/appsettings.json'
+        tokenPattern: 'doubleunderscores'
+
+    - task: AzureCLI@2
+      displayName: 'ACR login'
+      inputs:
+        azureSubscription: RPM_Service_Connection_ADO
+        scriptType: bash
+        scriptLocation: inlineScript
+        inlineScript: az acr login --name $(ACR_NAME)
+
+    - task: Docker@2
+      displayName: 'Docker build'
+      inputs:
+        command: build
+        repository: $(ACR_LOGIN_SERVER)/$(IMAGE_NAME)
+        dockerfile: Dockerfile
+        buildContext: .
+        tags: |
+          $(IMAGE_TAG)
+          latest
+
+    - task: Docker@2
+      displayName: 'Docker push → ACR'
+      inputs:
+        command: push
+        repository: $(ACR_LOGIN_SERVER)/$(IMAGE_NAME)
+        tags: |
+          $(IMAGE_TAG)
+          latest
+
+# =============================================================================
+# STAGE 4 — Deploy → DEV Web App  (develop branch only)
+# =============================================================================
+- stage: Deploy_Dev
+  displayName: 'Deploy → DEV'
+  dependsOn: Build
+  condition: |
+    and(
+      succeeded('Build'),
+      eq(variables['Build.SourceBranch'], 'refs/heads/develop'),
+      ne(variables['Build.Reason'], 'PullRequest')
+    )
+  variables:
+  - group: api-dev-vars
+  jobs:
+  - deployment: DeployDev
+    displayName: 'Web App deploy — dev'
+    environment: dev
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - task: AzureCLI@2
+            displayName: 'Update Web App image — DEV'
+            inputs:
+              azureSubscription: RPM_Service_Connection_ADO
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                subId=$(az account show --query id -o tsv)
+                az rest --method PATCH \
+                  --url "https://management.azure.com/subscriptions/${subId}/resourceGroups/$(RESOURCE_GROUP)/providers/Microsoft.Web/sites/$(WEB_APP_NAME)?api-version=2022-03-01" \
+                  --body "{\"properties\": {\"siteConfig\": {\"linuxFxVersion\": \"DOCKER|$(ACR_LOGIN_SERVER)/$(IMAGE_NAME):$(IMAGE_TAG)\", \"acrUseManagedIdentityCreds\": true}}}"
+
+                # ── Container App (commented out) ──────────────────────────
+                # az containerapp update \
+                #   --name $(CONTAINER_APP_NAME) \
+                #   --resource-group $(RESOURCE_GROUP) \
+                #   --image $(ACR_LOGIN_SERVER)/$(IMAGE_NAME):$(IMAGE_TAG)
+
+# =============================================================================
+# STAGE 5 — Deploy → DEMO Web App  (main branch only)
+# =============================================================================
+- stage: Deploy_Demo
+  displayName: 'Deploy → DEMO'
+  dependsOn: Build
+  condition: |
+    and(
+      succeeded('Build'),
+      eq(variables['Build.SourceBranch'], 'refs/heads/main'),
+      ne(variables['Build.Reason'], 'PullRequest')
+    )
+  variables:
+  - group: api-demo-vars
+  jobs:
+  - deployment: DeployDemo
+    displayName: 'Web App deploy — demo'
+    environment: demo
+    pool:
+      name: rpm-demo-agents
+      demands:
+        - Agent.Name -equals rpm-demo-agent-01
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - task: AzureCLI@2
+            displayName: 'Update Web App image — DEMO'
+            inputs:
+              azureSubscription: RPM_Service_Connection_ADO
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                subId=$(az account show --query id -o tsv)
+                az rest --method PATCH \
+                  --url "https://management.azure.com/subscriptions/${subId}/resourceGroups/$(RESOURCE_GROUP)/providers/Microsoft.Web/sites/$(WEB_APP_NAME)?api-version=2022-03-01" \
+                  --body "{\"properties\": {\"siteConfig\": {\"linuxFxVersion\": \"DOCKER|$(ACR_LOGIN_SERVER)/$(IMAGE_NAME):$(IMAGE_TAG)\", \"acrUseManagedIdentityCreds\": true}}}"
+
+                # ── Container App (commented out) ──────────────────────────
+                # az containerapp update \
+                #   --name $(CONTAINER_APP_NAME) \
+                #   --resource-group $(RESOURCE_GROUP) \
+                #   --image $(ACR_LOGIN_SERVER)/$(IMAGE_NAME):$(IMAGE_TAG)

@@ -1,0 +1,248 @@
+# =============================================================================
+# azure-pipelines.yml  —  OneTouch SWA  |  Single pipeline, all environments
+# =============================================================================
+# Branch → Environment mapping:
+#   develop  →  dev
+#   main     →  demo
+#
+# PR behaviour:
+#   PR opened/updated  →  Build + Test only (no deploy)
+#   Merged to branch   →  Build + Test + Deploy (deploy blocked if test fails)
+#
+# Pre-requisites — ADO Library → Variable Groups (each with SWA_DEPLOYMENT_TOKEN as secret):
+#   swa-dev-vars    → SWA_DEPLOYMENT_TOKEN  (rpm-dev-fe-app  api_key)
+#   swa-demo-vars   → SWA_DEPLOYMENT_TOKEN  (rpm-demo-fe-app api_key)
+#
+# To upgrade to Key Vault later:
+#   Link each Variable Group to KV secret 'swa-deployment-token' — no YAML change needed.
+# =============================================================================
+
+trigger:
+  branches:
+    include:
+      - develop
+      - main
+  paths:
+    include:
+      - '**'             # only trigger when frontend code changes
+    exclude:
+      - '**/*.yml'       # yml files in any subfolder
+      - '*.yml'          # yml files at root (e.g. azure-pipelines.yml)
+      - .gitignore
+      - README.md
+
+# Run Build + Test on every PR targeting develop — no deploy
+pr:
+  branches:
+    include:
+      - develop
+  paths:
+    include:
+      - rpm-web/**
+    exclude:
+      - rpm-web/**/*.yml
+      - rpm-web/.gitignore
+      - rpm-web/README.md
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  NODE_VERSION: '20.x'
+  APP_DIR: '.'
+  OUTPUT_DIR: 'dist'
+
+# =============================================================================
+# STAGE 1 — Lint  (fail fast before build)
+# =============================================================================
+stages:
+- stage: Lint
+  displayName: 'Lint — ESLint'
+  jobs:
+  - job: LintJob
+    displayName: 'ESLint check'
+    steps:
+
+    - task: NodeTool@0
+      displayName: 'Use Node.js $(NODE_VERSION)'
+      inputs:
+        versionSpec: $(NODE_VERSION)
+
+    - script: npm ci --legacy-peer-deps
+      workingDirectory: $(APP_DIR)
+      displayName: 'npm ci'
+
+    - script: npm run lint
+      workingDirectory: $(APP_DIR)
+      displayName: 'Lint — ESLint'
+      continueOnError: false   # fail the stage if lint errors found
+
+# =============================================================================
+# STAGE 2 — Unit Tests
+# =============================================================================
+- stage: Test
+  displayName: 'Test — Unit'
+  dependsOn: Lint
+  condition: succeeded('Lint')
+  jobs:
+  - job: TestJob
+    displayName: 'Run unit tests'
+    steps:
+
+    - task: NodeTool@0
+      displayName: 'Use Node.js $(NODE_VERSION)'
+      inputs:
+        versionSpec: $(NODE_VERSION)
+
+    - script: npm ci --legacy-peer-deps
+      workingDirectory: $(APP_DIR)
+      displayName: 'npm ci'
+
+    # Uncomment when unit tests are added (e.g. Vitest / Jest):
+    # - script: npm run test -- --run --reporter=junit --outputFile=test-results.xml
+    #   workingDirectory: $(APP_DIR)
+    #   displayName: 'Unit tests'
+    #
+    # - task: PublishTestResults@2
+    #   displayName: 'Publish test results'
+    #   inputs:
+    #     testResultsFormat: JUnit
+    #     testResultsFiles: '**/test-results.xml'
+    #   condition: always()    # publish even on failure so you see what broke
+
+# =============================================================================
+# STAGE 3 — Build  (only runs if Lint + Test pass)
+# =============================================================================
+- stage: Build
+  displayName: 'Build — Vite + React'
+  dependsOn: Test
+  condition: succeeded('Test')
+  variables:
+  - ${{ if eq(variables['Build.SourceBranch'], 'refs/heads/main') }}:
+    - group: swa-demo-vars       # VITE_ env vars for demo build
+  - ${{ if ne(variables['Build.SourceBranch'], 'refs/heads/main') }}:
+    - group: swa-dev-vars        # VITE_ env vars for dev build
+  jobs:
+  - job: BuildJob
+    displayName: 'npm ci  →  vite build'
+    steps:
+
+    - task: NodeTool@0
+      displayName: 'Use Node.js $(NODE_VERSION)'
+      inputs:
+        versionSpec: $(NODE_VERSION)
+
+    - script: npm ci --legacy-peer-deps
+      workingDirectory: $(APP_DIR)
+      displayName: 'npm ci'
+
+    - script: |
+        cat > $(APP_DIR)/.env << EOF
+        VITE_AZURE_CLIENT_ID=$(VITE_AZURE_CLIENT_ID)
+        VITE_AZURE_TENANT_ID=$(VITE_AZURE_TENANT_ID)
+        VITE_API_BASE_URL=$(VITE_API_BASE_URL)
+        EOF
+        echo ".env created from Variable Group"
+      workingDirectory: $(APP_DIR)
+      displayName: 'Create .env from Variable Group'
+
+    - script: npm run build
+      workingDirectory: $(APP_DIR)
+      displayName: 'vite build'
+
+    - task: PublishPipelineArtifact@1
+      displayName: 'Publish dist artifact'
+      inputs:
+        targetPath: $(APP_DIR)/$(OUTPUT_DIR)
+        artifact: swa-dist
+        publishLocation: pipeline
+
+# =============================================================================
+# STAGE 3 — Deploy → DEV  (develop branch only — skipped on PRs)
+# =============================================================================
+- stage: Deploy_Dev
+  displayName: 'Deploy → DEV'
+  dependsOn: Build
+  condition: |
+    and(
+      succeeded('Build'),
+      eq(variables['Build.SourceBranch'], 'refs/heads/develop'),
+      ne(variables['Build.Reason'], 'PullRequest')
+    )
+  variables:
+  - group: swa-dev-vars          # contains SWA_DEPLOYMENT_TOKEN (secret)
+  jobs:
+  - deployment: DeployDev
+    displayName: 'SWA deploy — rpm-dev-fe-app'
+    environment: dev
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - download: current
+            artifact: swa-dist
+            displayName: 'Download build artifact'
+
+          - script: |
+              if [ -z "$(SWA_DEPLOYMENT_TOKEN)" ]; then
+                echo "##vso[task.logissue type=error]SWA_DEPLOYMENT_TOKEN is empty or missing."
+                echo "##vso[task.logissue type=error]Token may have been reset — update swa-dev-vars in ADO Library."
+                exit 1
+              fi
+              echo "Token validation passed."
+            displayName: 'Validate deployment token'
+
+          - task: AzureStaticWebApp@0
+            displayName: 'Deploy to rpm-dev-fe-app'
+            inputs:
+              workingDirectory: $(Pipeline.Workspace)
+              app_location: 'swa-dist'
+              skip_app_build: true
+              azure_static_web_apps_api_token: $(SWA_DEPLOYMENT_TOKEN)
+
+# =============================================================================
+# STAGE 3 — Deploy → DEMO  (main branch only)
+# =============================================================================
+- stage: Deploy_Demo
+  displayName: 'Deploy → DEMO'
+  dependsOn: Build
+  condition: |
+    and(
+      succeeded('Build'),
+      eq(variables['Build.SourceBranch'], 'refs/heads/main'),
+      ne(variables['Build.Reason'], 'PullRequest')
+    )
+  variables:
+  - group: swa-demo-vars         # contains SWA_DEPLOYMENT_TOKEN (secret)
+  jobs:
+  - deployment: DeployDemo
+    displayName: 'SWA deploy — rpm-demo-fe-app'
+    environment: demo
+    pool:
+      name: rpm-demo-agents
+      demands:
+        - agent.name -equals rpm-demo-agent-01
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - download: current
+            artifact: swa-dist
+            displayName: 'Download build artifact'
+
+          - script: |
+              if [ -z "$(SWA_DEPLOYMENT_TOKEN)" ]; then
+                echo "##vso[task.logissue type=error]SWA_DEPLOYMENT_TOKEN is empty or missing."
+                echo "##vso[task.logissue type=error]Token may have been reset — update swa-demo-vars in ADO Library."
+                exit 1
+              fi
+              echo "Token validation passed."
+            displayName: 'Validate deployment token'
+
+          - task: AzureStaticWebApp@0
+            displayName: 'Deploy to rpm-demo-fe-app'
+            inputs:
+              workingDirectory: $(Pipeline.Workspace)
+              app_location: 'swa-dist'
+              skip_app_build: true
+              azure_static_web_apps_api_token: $(SWA_DEPLOYMENT_TOKEN)

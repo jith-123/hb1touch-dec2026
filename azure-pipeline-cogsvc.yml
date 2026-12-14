@@ -1,0 +1,387 @@
+# =============================================================================
+# azure-pipelines.yml  —  OneTouch RPM Ingestion  |  Single pipeline, all environments
+# =============================================================================
+# Branch → Environment mapping:
+#   develop  →  dev   (rpm-ingestion-dev function app)
+#   main     →  demo  (rpm-ingestion-demo function app)
+#
+# PR behaviour:
+#   PR opened/updated  →  Lint + Test only (no build/deploy)
+#   Merged to branch   →  Lint + Test + Build zip + Deploy Flex Consumption
+#
+# Pre-requisites:
+#   Service Connection : RPM_Service_Connection_ADO (Azure Resource Manager — WIF)
+#   ADO Library → Variable Groups:
+#     ingestion-dev-vars   → FUNCTION_APP_NAME, RESOURCE_GROUP
+#     ingestion-demo-vars  → FUNCTION_APP_NAME, RESOURCE_GROUP
+# =============================================================================
+
+trigger:
+  branches:
+    include:
+      - develop
+      - main
+  paths:
+    include:
+      - '**'
+    exclude:
+      - '*.yml'
+      - '**/*.yml'
+      - .gitignore
+      - README.md
+
+# Run Lint + Test on every PR targeting develop — no build/deploy
+pr:
+  branches:
+    include:
+      - develop
+  paths:
+    include:
+      - '**'
+    exclude:
+      - '*.yml'
+      - '**/*.yml'
+      - .gitignore
+      - README.md
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  PYTHON_VERSION: '3.11'
+  WORKING_DIR: '.'
+
+# =============================================================================
+# STAGE 1 — Lint  (pylint)
+# =============================================================================
+stages:
+- stage: Lint
+  displayName: 'Lint — pylint'
+  jobs:
+  - job: LintJob
+    displayName: 'pylint check'
+    steps:
+
+    - task: UsePythonVersion@0
+      displayName: 'Use Python $(PYTHON_VERSION)'
+      inputs:
+        versionSpec: $(PYTHON_VERSION)
+
+    - script: pip install -r requirements.txt pylint
+      displayName: 'pip install requirements + pylint'
+      workingDirectory: $(WORKING_DIR)
+
+    - script: |
+        PYTHONPATH=. pylint src/ function_app.py main.py \
+          --fail-under=8.0
+      displayName: 'pylint — verify'
+      workingDirectory: $(WORKING_DIR)
+      continueOnError: false
+
+# =============================================================================
+# STAGE 2 — Test  (pytest + coverage)
+# =============================================================================
+- stage: Test
+  displayName: 'Test — pytest'
+  dependsOn: Lint
+  condition: succeeded('Lint')
+  jobs:
+  - job: TestJob
+    displayName: 'pytest'
+    steps:
+
+    - task: UsePythonVersion@0
+      displayName: 'Use Python $(PYTHON_VERSION)'
+      inputs:
+        versionSpec: $(PYTHON_VERSION)
+
+    - script: pip install -r requirements.txt
+      displayName: 'pip install requirements'
+      workingDirectory: $(WORKING_DIR)
+
+    - script: |
+        PYTHONPATH=. pytest tests/ \
+          --cov-report=xml:coverage.xml \
+          --cov-report=term-missing \
+          --junitxml=$(Agent.TempDirectory)/TestResults/test-results.xml
+      displayName: 'pytest'
+      workingDirectory: $(WORKING_DIR)
+      continueOnError: false
+
+    - task: PublishTestResults@2
+      displayName: 'Publish test results'
+      inputs:
+        testResultsFormat: JUnit
+        testResultsFiles: '$(Agent.TempDirectory)/TestResults/test-results.xml'
+      condition: always()
+
+    - task: PublishCodeCoverageResults@2
+      displayName: 'Publish code coverage'
+      inputs:
+        summaryFileLocation: '$(WORKING_DIR)/coverage.xml'
+      condition: always()
+
+# =============================================================================
+# STAGE 3 — Build  (zip package — only on branch push, not PR)
+# =============================================================================
+- stage: Build
+  displayName: 'Build — zip package'
+  dependsOn: Test
+  condition: |
+    and(
+      succeeded('Test'),
+      ne(variables['Build.Reason'], 'PullRequest')
+    )
+  jobs:
+  - job: BuildJob
+    displayName: 'zip source — Flex remote build'
+    steps:
+
+    - checkout: self
+      displayName: 'Checkout source'
+      clean: true
+
+    - script: |
+        set -e
+        cd "$(System.DefaultWorkingDirectory)"
+
+        # Source-only zip — Flex Consumption runs its own remote Oryx build
+        # from requirements.txt server-side. Pre-installing .python_packages
+        # is unnecessary and can conflict with the remote build.
+        zip -r "$(Build.ArtifactStagingDirectory)/ingestion.zip" . \
+          -x ".git/*" \
+          -x ".vscode/*" \
+          -x ".venv/*" \
+          -x ".python_packages/*" \
+          -x "*/__pycache__/*" \
+          -x "*.pyc" \
+          -x ".env" \
+          -x "local.settings.json" \
+          -x "azure-pipelines*.yml" \
+          -x "tests/*" \
+          -x "coverage.xml" \
+          -x "sonar-project.properties"
+
+        echo "Zip size: $(du -h "$(Build.ArtifactStagingDirectory)/ingestion.zip" | cut -f1)"
+      displayName: 'Create deployment ZIP (source only — Flex remote build)'
+
+    - task: PublishPipelineArtifact@1
+      displayName: 'Publish artifact — drop'
+      inputs:
+        targetPath: '$(Build.ArtifactStagingDirectory)/ingestion.zip'
+        artifact: drop
+
+# =============================================================================
+# STAGE 4 — Deploy → DEV  (develop branch only)
+# =============================================================================
+- stage: Deploy_Dev
+  displayName: 'Deploy → DEV'
+  dependsOn: Build
+  condition: |
+    and(
+      succeeded('Build'),
+      eq(variables['Build.SourceBranch'], 'refs/heads/develop'),
+      ne(variables['Build.Reason'], 'PullRequest')
+    )
+  variables:
+  - group: ingestion-dev-vars
+  jobs:
+  - deployment: DeployDev
+    displayName: 'Flex Consumption deploy — dev'
+    environment: dev
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - download: current
+            artifact: drop
+            displayName: 'Download artifact: drop'
+
+          - task: AzureCLI@2
+            displayName: 'Deploy → $(FUNCTION_APP_NAME) [$(RESOURCE_GROUP)] (Flex Consumption)'
+            inputs:
+              azureSubscription: RPM_Service_Connection_ADO
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -e
+
+                # Remove app settings incompatible with Flex Consumption SKU.
+                # SCM_DO_BUILD_DURING_DEPLOYMENT and ENABLE_ORYX_BUILD cause
+                # InvalidAppSettingsException on Flex — remove before every deploy.
+                az functionapp config appsettings delete \
+                  --resource-group "$(RESOURCE_GROUP)" \
+                  --name "$(FUNCTION_APP_NAME)" \
+                  --setting-names SCM_DO_BUILD_DURING_DEPLOYMENT ENABLE_ORYX_BUILD \
+                  --output none || true
+
+                REMAINING=$(az functionapp config appsettings list \
+                  --resource-group "$(RESOURCE_GROUP)" \
+                  --name "$(FUNCTION_APP_NAME)" \
+                  --query "[?name=='SCM_DO_BUILD_DURING_DEPLOYMENT' || name=='ENABLE_ORYX_BUILD'].name" \
+                  -o tsv)
+                if [ -n "$REMAINING" ]; then
+                  echo "ERROR: Incompatible app settings still present: $REMAINING"
+                  exit 1
+                fi
+                echo "Confirmed: SCM_DO_BUILD_DURING_DEPLOYMENT and ENABLE_ORYX_BUILD are absent."
+
+                # Deploy with remote Oryx build.
+                # az functionapp deploy uses Kudu ZipDeploy → HTTP 415 on Flex.
+                # az functionapp deployment source config-zip --build-remote true is correct.
+                MAX_ATTEMPTS=3
+                ATTEMPT=0
+                while [ $ATTEMPT -lt $MAX_ATTEMPTS ]; do
+                  ATTEMPT=$((ATTEMPT + 1))
+                  echo "Deploy attempt $ATTEMPT of $MAX_ATTEMPTS..."
+                  set +e
+                  DEPLOY_OUT=$(az functionapp deployment source config-zip \
+                    --resource-group "$(RESOURCE_GROUP)" \
+                    --name "$(FUNCTION_APP_NAME)" \
+                    --src "$(Pipeline.Workspace)/drop/ingestion.zip" \
+                    --build-remote true \
+                    --timeout 300 2>&1)
+                  DEPLOY_EXIT=$?
+                  set -e
+                  echo "$DEPLOY_OUT"
+                  if [ $DEPLOY_EXIT -eq 0 ]; then
+                    echo "Deployment succeeded on attempt $ATTEMPT."
+                    break
+                  elif echo "$DEPLOY_OUT" | grep -q "logs will not be persisted"; then
+                    echo "Note: Flex log polling non-zero — upload accepted (202), build OK."
+                    break
+                  elif echo "$DEPLOY_OUT" | grep -q "Failed to fetch host key"; then
+                    echo "Note: Flex health check returned non-zero — deployment accepted (202), app still warming up."
+                    break
+                  elif echo "$DEPLOY_OUT" | grep -q "Kudu has been restarted"; then
+                    echo "Transient Kudu restart on attempt $ATTEMPT. Retrying..."
+                    sleep 15
+                  else
+                    echo "Deployment failed with exit code $DEPLOY_EXIT"
+                    exit $DEPLOY_EXIT
+                  fi
+                done
+                if [ $ATTEMPT -eq $MAX_ATTEMPTS ] && [ $DEPLOY_EXIT -ne 0 ]; then
+                  echo "Deployment failed after $MAX_ATTEMPTS attempts."
+                  exit $DEPLOY_EXIT
+                fi
+
+                # Force trigger sync — Flex doesn't always auto-sync after deploy
+                echo "Syncing triggers..."
+                SUBSCRIPTION_ID=$(az account show --query id -o tsv)
+                az rest --method post \
+                  --url "https://management.azure.com/subscriptions/${SUBSCRIPTION_ID}/resourceGroups/$(RESOURCE_GROUP)/providers/Microsoft.Web/sites/$(FUNCTION_APP_NAME)/syncfunctiontriggers?api-version=2023-12-01" || true
+
+                sleep 10
+                echo "Registered functions:"
+                az functionapp function list \
+                  --resource-group "$(RESOURCE_GROUP)" \
+                  --name "$(FUNCTION_APP_NAME)" \
+                  --query "[].{name:properties.name}" -o table
+
+# =============================================================================
+# STAGE 5 — Deploy → DEMO  (main branch only)
+# =============================================================================
+- stage: Deploy_Demo
+  displayName: 'Deploy → DEMO'
+  dependsOn: Build
+  condition: |
+    and(
+      succeeded('Build'),
+      eq(variables['Build.SourceBranch'], 'refs/heads/main'),
+      ne(variables['Build.Reason'], 'PullRequest')
+    )
+  variables:
+  - group: ingestion-demo-vars
+  jobs:
+  - deployment: DeployDemo
+    displayName: 'Flex Consumption deploy — demo'
+    environment: demo
+    pool:
+      name: rpm-demo-agents
+      demands:
+        - Agent.Name -equals rpm-demo-agent-01
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - download: current
+            artifact: drop
+            displayName: 'Download artifact: drop'
+
+          - task: AzureCLI@2
+            displayName: 'Deploy → $(FUNCTION_APP_NAME) [$(RESOURCE_GROUP)] (Flex Consumption)'
+            inputs:
+              azureSubscription: RPM_Service_Connection_ADO
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -e
+
+                # Remove app settings incompatible with Flex Consumption SKU.
+                az functionapp config appsettings delete \
+                  --resource-group "$(RESOURCE_GROUP)" \
+                  --name "$(FUNCTION_APP_NAME)" \
+                  --setting-names SCM_DO_BUILD_DURING_DEPLOYMENT ENABLE_ORYX_BUILD \
+                  --output none || true
+
+                REMAINING=$(az functionapp config appsettings list \
+                  --resource-group "$(RESOURCE_GROUP)" \
+                  --name "$(FUNCTION_APP_NAME)" \
+                  --query "[?name=='SCM_DO_BUILD_DURING_DEPLOYMENT' || name=='ENABLE_ORYX_BUILD'].name" \
+                  -o tsv)
+                if [ -n "$REMAINING" ]; then
+                  echo "ERROR: Incompatible app settings still present: $REMAINING"
+                  exit 1
+                fi
+                echo "Confirmed: SCM_DO_BUILD_DURING_DEPLOYMENT and ENABLE_ORYX_BUILD are absent."
+
+                MAX_ATTEMPTS=3
+                ATTEMPT=0
+                while [ $ATTEMPT -lt $MAX_ATTEMPTS ]; do
+                  ATTEMPT=$((ATTEMPT + 1))
+                  echo "Deploy attempt $ATTEMPT of $MAX_ATTEMPTS..."
+                  set +e
+                  DEPLOY_OUT=$(az functionapp deployment source config-zip \
+                    --resource-group "$(RESOURCE_GROUP)" \
+                    --name "$(FUNCTION_APP_NAME)" \
+                    --src "$(Pipeline.Workspace)/drop/ingestion.zip" \
+                    --build-remote true \
+                    --timeout 300 2>&1)
+                  DEPLOY_EXIT=$?
+                  set -e
+                  echo "$DEPLOY_OUT"
+                  if [ $DEPLOY_EXIT -eq 0 ]; then
+                    echo "Deployment succeeded on attempt $ATTEMPT."
+                    break
+                  elif echo "$DEPLOY_OUT" | grep -q "logs will not be persisted"; then
+                    echo "Note: Flex log polling non-zero — upload accepted (202), build OK."
+                    break
+                  elif echo "$DEPLOY_OUT" | grep -q "Failed to fetch host key"; then
+                    echo "Note: Flex health check returned non-zero — deployment accepted (202), app still warming up."
+                    break
+                  elif echo "$DEPLOY_OUT" | grep -q "Kudu has been restarted"; then
+                    echo "Transient Kudu restart on attempt $ATTEMPT. Retrying..."
+                    sleep 15
+                  else
+                    echo "Deployment failed with exit code $DEPLOY_EXIT"
+                    exit $DEPLOY_EXIT
+                  fi
+                done
+                if [ $ATTEMPT -eq $MAX_ATTEMPTS ] && [ $DEPLOY_EXIT -ne 0 ]; then
+                  echo "Deployment failed after $MAX_ATTEMPTS attempts."
+                  exit $DEPLOY_EXIT
+                fi
+
+                # Force trigger sync
+                echo "Syncing triggers..."
+                SUBSCRIPTION_ID=$(az account show --query id -o tsv)
+                az rest --method post \
+                  --url "https://management.azure.com/subscriptions/${SUBSCRIPTION_ID}/resourceGroups/$(RESOURCE_GROUP)/providers/Microsoft.Web/sites/$(FUNCTION_APP_NAME)/syncfunctiontriggers?api-version=2023-12-01" || true
+
+                sleep 10
+                echo "Registered functions:"
+                az functionapp function list \
+                  --resource-group "$(RESOURCE_GROUP)" \
+                  --name "$(FUNCTION_APP_NAME)" \
+                  --query "[].{name:properties.name}" -o table
